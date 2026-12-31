@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
@@ -114,7 +115,7 @@ public class Store {
     }
 
     @Transactional
-    public Map<String, Object> ingestMembers(String tenantId, String snapshotDate, List> rows) {
+    public Map<String, Object> ingestMembers(String tenantId, String snapshotDate, List<Map<String, Object>> rows) {
         String runId = UUID.randomUUID().toString();
         String started = Instant.now().toString();
         int applied = 0;
@@ -134,19 +135,10 @@ public class Store {
             }
 
             String eventKey = mbrId + ":" + Objects.toString(snapshotDate, "");
-            Integer seen = jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM seen_events WHERE tenant_id=? AND source_type='members' AND event_key=? AND payload_hash=?",
-                    Integer.class, tenantId, eventKey, hash
-            );
-            if (seen != null && seen > 0) {
+            if (!markEventSeen(tenantId, "members", eventKey, hash)) {
                 duplicates++;
                 continue;
             }
-
-            jdbc.update(
-                    "INSERT INTO seen_events (tenant_id, source_type, event_key, payload_hash, created_at) VALUES (?, 'members', ?, ?, ?)",
-                    tenantId, eventKey, hash, Instant.now().toString()
-            );
 
             MergeRules.OptOutResult opt = MergeRules.normalizeOptOut(row.get("outreach_opt_out"));
             if (!opt.valid()) {
@@ -155,6 +147,8 @@ public class Store {
                         tenantId, hash, Instant.now().toString()
                 );
             }
+            // Unknown consent values must never make a member callable.
+            int effectiveOptOut = (!opt.valid() || opt.optOut()) ? 1 : 0;
 
             String enrollmentStatus = Objects.toString(row.get("enrollment_status"), "active").trim().toLowerCase();
             String careManager = Objects.toString(row.get("care_manager"), "Unassigned");
@@ -177,7 +171,7 @@ public class Store {
                     Objects.toString(row.get("first_name"), ""),
                     Objects.toString(row.get("last_name"), ""),
                     careManager, riskLevel, lang, phoneCallable, enrollmentStatus,
-                    opt.optOut() ? 1 : 0,
+                    effectiveOptOut,
                     toJson(effectiveGaps), toJson(closedGaps),
                     lastContactAt, lastContactOutcome, snapshotDate, score
             );
@@ -202,7 +196,7 @@ public class Store {
     }
 
     @Transactional
-    public Map<String, Object> ingestClaims(String tenantId, List> claims) {
+    public Map<String, Object> ingestClaims(String tenantId, List<Map<String, Object>> claims) {
         String runId = UUID.randomUUID().toString();
         String started = Instant.now().toString();
         int applied = 0;
@@ -232,7 +226,7 @@ public class Store {
             applied++;
 
             if ("closes_gap".equals(note)) {
-                List> existing = jdbc.queryForList(
+                List<Map<String, Object>> existing = jdbc.queryForList(
                         "SELECT open_gaps_json, closed_gaps_json, risk_level, last_contact_at FROM golden_members WHERE tenant_id=? AND mbr_id=?",
                         tenantId, mbrId
                 );
@@ -301,7 +295,7 @@ public class Store {
     }
 
     private List<String> loadClosedGaps(String tenantId, String mbrId) {
-        List> rows = jdbc.queryForList(
+        List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT closed_gaps_json FROM golden_members WHERE tenant_id=? AND mbr_id=?",
                 tenantId, mbrId
         );
@@ -311,7 +305,7 @@ public class Store {
         return fromJsonList(Objects.toString(rows.get(0).get("closed_gaps_json"), "[]"));
     }
 
-    public List> worklist(String tenantId, String careManager, int limit) {
+    public List<Map<String, Object>> worklist(String tenantId, String careManager, int limit) {
         return jdbc.queryForList("""
             SELECT mbr_id, care_manager, risk_level, preferred_language, phone_callable,
                    open_gaps_json, last_contact_at, priority_score
@@ -324,7 +318,7 @@ public class Store {
             """, tenantId, careManager, limit);
     }
 
-    public List> members(String tenantId, String careManager, int limit) {
+    public List<Map<String, Object>> members(String tenantId, String careManager, int limit) {
         if (careManager != null && !careManager.isBlank()) {
             return jdbc.queryForList(
                     "SELECT mbr_id, care_manager, risk_level, enrollment_status, opt_out, open_gaps_json, priority_score FROM golden_members WHERE tenant_id=? AND care_manager=? ORDER BY priority_score DESC LIMIT ?",
@@ -337,8 +331,8 @@ public class Store {
         );
     }
 
-    public Optional> member(String tenantId, String mbrId) {
-        List> rows = jdbc.queryForList(
+    public Optional<Map<String, Object>> member(String tenantId, String mbrId) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT * FROM golden_members WHERE tenant_id=? AND mbr_id=?",
                 tenantId, mbrId
         );
@@ -380,7 +374,7 @@ public class Store {
                 tenantId
         );
         int rejected = count("SELECT COUNT(*) FROM dead_letters WHERE tenant_id=?", tenantId);
-        List> runs = jdbc.queryForList(
+        List<Map<String, Object>> runs = jdbc.queryForList(
                 "SELECT run_id, source_type, fetched_count, applied_count, duplicate_count, rejected_count, finished_at FROM ingest_runs WHERE tenant_id=? ORDER BY started_at DESC LIMIT 10",
                 tenantId
         );
@@ -414,6 +408,22 @@ public class Store {
     private int count(String sql, Object... args) {
         Integer value = jdbc.queryForObject(sql, Integer.class, args);
         return value == null ? 0 : value;
+    }
+
+    /**
+     * Atomically records an event. The primary key on seen_events makes this
+     * safe when two ingestion workers process the same event concurrently.
+     */
+    private boolean markEventSeen(String tenantId, String sourceType, String eventKey, String payloadHash) {
+        try {
+            jdbc.update(
+                    "INSERT INTO seen_events (tenant_id, source_type, event_key, payload_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+                    tenantId, sourceType, eventKey, payloadHash, Instant.now().toString()
+            );
+            return true;
+        } catch (DuplicateKeyException duplicate) {
+            return false;
+        }
     }
 
     private void appendAudit(String tenantId, String action, Map<String, Object> detail) {
