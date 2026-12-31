@@ -1,0 +1,9 @@
+server:
+  port: ${PORT:8080}
+
+spring:
+  datasource:
+    url: ${JDBC_URL:jdbc:h2:file:/tmp/bluegrass;AUTO_SERVER=TRUE}
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
