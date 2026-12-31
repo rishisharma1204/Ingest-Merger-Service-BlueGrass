@@ -24,18 +24,41 @@ import java.util.Objects;
 
 @RestController
 public class ApiController {
-    private final Store store;
-    private final ObjectMapper mapper = new ObjectMapper();
 
-    public ApiController(Store store) {
-        this.store = store;
+    private static final String TENANT_HEADER = "X-Tenant-Id";
+    private static final String DEFAULT_SNAPSHOT_DATE = "2026-12-23";
+    private static final int MAX_LIMIT = 200;
+
+    private final Store store;
+    private final ObjectMapper mapper;
+
+    public ApiController(Store store, ObjectMapper mapper) {
+        this.store = Objects.requireNonNull(store, "store must not be null");
+        this.mapper = Objects.requireNonNull(mapper, "mapper must not be null");
     }
 
     private String tenant(String header) {
         if (header == null || header.isBlank()) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Missing X-Tenant-Id header");
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Missing " + TENANT_HEADER + " header"
+            );
         }
-        return header.trim();
+
+        String tenantId = header.trim();
+
+        if (tenantId.length() > 128) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Invalid " + TENANT_HEADER + " header"
+            );
+        }
+
+        return tenantId;
+    }
+
+    private int boundedLimit(int limit) {
+        return Math.min(Math.max(limit, 1), MAX_LIMIT);
     }
 
     @GetMapping("/healthz")
@@ -44,148 +67,396 @@ public class ApiController {
     }
 
     @GetMapping("/readyz")
-    public ResponseEntity> readyz() {
+    public ResponseEntity<Map<String, String>> readyz() {
         try {
             store.isReady();
-            return ResponseEntity.ok(Map.of("status", "ready"));
+
+            return ResponseEntity.ok(
+                    Map.of("status", "ready")
+            );
+
         } catch (Exception e) {
-            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("status", "not_ready"));
+            return ResponseEntity
+                    .status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("status", "not_ready"));
         }
     }
 
     @PostMapping("/v1/ingest/members")
     public Map<String, Object> ingestMembers(
-            @RequestHeader(value = "X-Tenant-Id", required = false) String tenantId,
-            @RequestBody Map<String, Object> payload
+            @RequestHeader(
+                    value = TENANT_HEADER,
+                    required = false
+            ) String tenantId,
+
+            @RequestBody(required = false)
+            Map<String, Object> payload
     ) {
-        String t = tenant(tenantId);
-        String snapshotDate = Objects.toString(payload.get("snapshot_date"), "2026-12-23");
-        List> data = extractMapList(payload.get("data"));
-        return store.ingestMembers(t, snapshotDate, data);
+
+        String tenant = tenant(tenantId);
+        Map<String, Object> body = requirePayload(payload);
+
+        String snapshotDate = Objects.toString(
+                body.get("snapshot_date"),
+                DEFAULT_SNAPSHOT_DATE
+        );
+
+        List<Map<String, Object>> data =
+                extractMapList(body.get("data"));
+
+        return store.ingestMembers(
+                tenant,
+                snapshotDate,
+                data
+        );
     }
 
     @PostMapping("/v1/ingest/claims")
     public Map<String, Object> ingestClaims(
-            @RequestHeader(value = "X-Tenant-Id", required = false) String tenantId,
-            @RequestBody Map<String, Object> payload
+            @RequestHeader(
+                    value = TENANT_HEADER,
+                    required = false
+            ) String tenantId,
+
+            @RequestBody(required = false)
+            Map<String, Object> payload
     ) {
-        String t = tenant(tenantId);
-        List> data = extractMapList(payload.get("data"));
-        return store.ingestClaims(t, data);
+
+        String tenant = tenant(tenantId);
+        Map<String, Object> body = requirePayload(payload);
+
+        List<Map<String, Object>> data =
+                extractMapList(body.get("data"));
+
+        return store.ingestClaims(
+                tenant,
+                data
+        );
     }
 
     @PostMapping("/v1/ingest/fixtures")
-    public Map<String, Object> ingestFixtures(@RequestHeader(value = "X-Tenant-Id", required = false) String tenantId) throws Exception {
-        String t = tenant(tenantId);
-        List> results = new ArrayList<>();
-        for (String name : List.of("members_page_1.json", "members_page_2.json", "members_page_3.json")) {
-            ClassPathResource res = new ClassPathResource("data/" + name);
-            if (res.exists()) {
-                try (InputStream is = res.getInputStream()) {
-                    Map<String, Object> json = mapper.readValue(is, new TypeReference>() {});
-                    List> data = extractMapList(json.get("data"));
-                    Map<String, Object> r = new LinkedHashMap<>(
-                            store.ingestMembers(t, Objects.toString(json.get("snapshot_date"), "2026-12-23"), data)
-                    );
-                    r.put("file", name);
-                    results.add(r);
-                }
+    public Map<String, Object> ingestFixtures(
+            @RequestHeader(
+                    value = TENANT_HEADER,
+                    required = false
+            ) String tenantId
+    ) throws Exception {
+
+        String tenant = tenant(tenantId);
+
+        List<Map<String, Object>> results =
+                new ArrayList<>();
+
+        for (String name : List.of(
+                "members_page_1.json",
+                "members_page_2.json",
+                "members_page_3.json"
+        )) {
+
+            ClassPathResource resource =
+                    new ClassPathResource("data/" + name);
+
+            if (!resource.exists()) {
+                continue;
+            }
+
+            try (InputStream input = resource.getInputStream()) {
+
+                Map<String, Object> json = mapper.readValue(
+                        input,
+                        new TypeReference<Map<String, Object>>() {}
+                );
+
+                String snapshotDate = Objects.toString(
+                        json.get("snapshot_date"),
+                        DEFAULT_SNAPSHOT_DATE
+                );
+
+                List<Map<String, Object>> data =
+                        extractMapList(json.get("data"));
+
+                Map<String, Object> result =
+                        new LinkedHashMap<>(
+                                store.ingestMembers(
+                                        tenant,
+                                        snapshotDate,
+                                        data
+                                )
+                        );
+
+                result.put("file", name);
+                results.add(result);
             }
         }
-        ClassPathResource claims = new ClassPathResource("data/recent_claims.json");
-        if (claims.exists()) {
-            try (InputStream is = claims.getInputStream()) {
-                Map<String, Object> json = mapper.readValue(is, new TypeReference>() {});
-                List> data = extractMapList(json.get("data"));
-                Map<String, Object> r = new LinkedHashMap<>(store.ingestClaims(t, data));
-                r.put("file", "recent_claims.json");
-                results.add(r);
+
+        ClassPathResource claimsResource =
+                new ClassPathResource("data/recent_claims.json");
+
+        if (claimsResource.exists()) {
+
+            try (InputStream input =
+                         claimsResource.getInputStream()) {
+
+                Map<String, Object> json = mapper.readValue(
+                        input,
+                        new TypeReference<Map<String, Object>>() {}
+                );
+
+                List<Map<String, Object>> data =
+                        extractMapList(json.get("data"));
+
+                Map<String, Object> result =
+                        new LinkedHashMap<>(
+                                store.ingestClaims(
+                                        tenant,
+                                        data
+                                )
+                        );
+
+                result.put("file", "recent_claims.json");
+                results.add(result);
             }
         }
-        return Map.of("tenant_id", t, "results", results);
+
+        return Map.of(
+                "tenant_id", tenant,
+                "results", results
+        );
     }
 
     @GetMapping("/v1/members/{mbrId}")
     public Map<String, Object> getMember(
-            @RequestHeader(value = "X-Tenant-Id", required = false) String tenantId,
+            @RequestHeader(
+                    value = TENANT_HEADER,
+                    required = false
+            ) String tenantId,
+
             @PathVariable String mbrId
     ) {
-        String t = tenant(tenantId);
-        Map<String, Object> row = store.member(t, mbrId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Member not found"));
-        String status = Objects.toString(row.get("enrollment_status"), "active");
-        boolean optOut = ((Number) row.get("opt_out")).intValue() != 0;
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("mbr_id", row.get("mbr_id"));
-        out.put("care_manager", row.get("care_manager"));
-        out.put("risk_level", row.get("risk_level"));
-        out.put("preferred_language", row.get("preferred_language"));
-        out.put("phone_callable", ((Number) row.get("phone_callable")).intValue() != 0);
-        out.put("enrollment_status", status);
-        out.put("opt_out", optOut);
-        out.put("callable", !"deceased".equalsIgnoreCase(status) && !optOut);
-        out.put("open_gaps_json", row.get("open_gaps_json"));
-        out.put("closed_gaps_json", row.get("closed_gaps_json"));
-        out.put("last_contact_at", row.get("last_contact_at"));
-        out.put("priority_score", row.get("priority_score"));
-        return out;
+
+        String tenant = tenant(tenantId);
+
+        Map<String, Object> row = store.member(
+                tenant,
+                mbrId
+        ).orElseThrow(() ->
+                new ResponseStatusException(
+                        HttpStatus.NOT_FOUND,
+                        "Member not found"
+                )
+        );
+
+        String status = Objects.toString(
+                row.get("enrollment_status"),
+                "active"
+        );
+
+        boolean optOut = asBoolean(row.get("opt_out"));
+        boolean deceased = "deceased".equalsIgnoreCase(status);
+
+        Map<String, Object> response =
+                new LinkedHashMap<>();
+
+        response.put("mbr_id", row.get("mbr_id"));
+        response.put("care_manager", row.get("care_manager"));
+        response.put("risk_level", row.get("risk_level"));
+        response.put("preferred_language", row.get("preferred_language"));
+
+        response.put(
+                "phone_callable",
+                asBoolean(row.get("phone_callable"))
+        );
+
+        response.put("enrollment_status", status);
+        response.put("opt_out", optOut);
+        response.put("callable", !deceased && !optOut);
+
+        response.put("open_gaps_json", row.get("open_gaps_json"));
+        response.put("closed_gaps_json", row.get("closed_gaps_json"));
+        response.put("last_contact_at", row.get("last_contact_at"));
+        response.put("priority_score", row.get("priority_score"));
+
+        return response;
     }
 
     @GetMapping("/v1/members")
     public Map<String, Object> listMembers(
-            @RequestHeader(value = "X-Tenant-Id", required = false) String tenantId,
-            @RequestParam(required = false) String care_manager,
-            @RequestParam(defaultValue = "50") int limit
+            @RequestHeader(
+                    value = TENANT_HEADER,
+                    required = false
+            ) String tenantId,
+
+            @RequestParam(required = false)
+            String care_manager,
+
+            @RequestParam(defaultValue = "50")
+            int limit
     ) {
-        String t = tenant(tenantId);
-        List> items = store.members(t, care_manager, Math.min(Math.max(limit, 1), 200));
-        return Map.of("tenant_id", t, "count", items.size(), "items", items);
+
+        String tenant = tenant(tenantId);
+
+        List<Map<String, Object>> items =
+                store.members(
+                        tenant,
+                        care_manager,
+                        boundedLimit(limit)
+                );
+
+        return Map.of(
+                "tenant_id", tenant,
+                "count", items.size(),
+                "items", items
+        );
     }
 
     @GetMapping("/v1/worklist")
     public Map<String, Object> worklist(
-            @RequestHeader(value = "X-Tenant-Id", required = false) String tenantId,
-            @RequestParam String care_manager,
-            @RequestParam(defaultValue = "50") int limit
+            @RequestHeader(
+                    value = TENANT_HEADER,
+                    required = false
+            ) String tenantId,
+
+            @RequestParam
+            String care_manager,
+
+            @RequestParam(defaultValue = "50")
+            int limit
     ) {
-        String t = tenant(tenantId);
-        List> items = store.worklist(t, care_manager, Math.min(Math.max(limit, 1), 200));
-        return Map.of("tenant_id", t, "care_manager", care_manager, "count", items.size(), "items", items);
+
+        String tenant = tenant(tenantId);
+
+        if (care_manager == null || care_manager.isBlank()) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "care_manager must not be blank"
+            );
+        }
+
+        List<Map<String, Object>> items =
+                store.worklist(
+                        tenant,
+                        care_manager.trim(),
+                        boundedLimit(limit)
+                );
+
+        return Map.of(
+                "tenant_id", tenant,
+                "care_manager", care_manager.trim(),
+                "count", items.size(),
+                "items", items
+        );
     }
 
     @PostMapping("/v1/outcomes")
     public Map<String, Object> postOutcome(
-            @RequestHeader(value = "X-Tenant-Id", required = false) String tenantId,
-            @RequestBody Map<String, Object> body
+            @RequestHeader(
+                    value = TENANT_HEADER,
+                    required = false
+            ) String tenantId,
+
+            @RequestBody(required = false)
+            Map<String, Object> body
     ) {
-        String t = tenant(tenantId);
-        if (!store.recordOutcome(t, body)) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Member not found for tenant");
+
+        String tenant = tenant(tenantId);
+        Map<String, Object> payload = requirePayload(body);
+
+        if (!store.recordOutcome(tenant, payload)) {
+            throw new ResponseStatusException(
+                    HttpStatus.NOT_FOUND,
+                    "Member not found for tenant"
+            );
         }
-        return Map.of("status", "recorded", "tenant_id", t);
+
+        return Map.of(
+                "status", "recorded",
+                "tenant_id", tenant
+        );
     }
 
     @GetMapping("/v1/admin/status")
-    public Map<String, Object> adminStatus(@RequestHeader(value = "X-Tenant-Id", required = false) String tenantId) {
+    public Map<String, Object> adminStatus(
+            @RequestHeader(
+                    value = TENANT_HEADER,
+                    required = false
+            ) String tenantId
+    ) {
+
         return store.adminStatus(tenant(tenantId));
     }
 
-    @GetMapping(value = "/metrics", produces = MediaType.TEXT_PLAIN_VALUE)
+    @GetMapping(
+            value = "/metrics",
+            produces = MediaType.TEXT_PLAIN_VALUE
+    )
     public String metrics() {
         return store.prometheusMetrics();
     }
 
+    private Map<String, Object> requirePayload(
+            Map<String, Object> payload
+    ) {
+
+        if (payload == null) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Request body must be a JSON object"
+            );
+        }
+
+        return payload;
+    }
+
     @SuppressWarnings("unchecked")
-    private List> extractMapList(Object raw) {
+    private List<Map<String, Object>> extractMapList(
+            Object raw
+    ) {
+
         if (!(raw instanceof List<?> list)) {
-            return List.of();
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "'data' must be a JSON array"
+            );
         }
-        List> out = new ArrayList<>(list.size());
-        for (Object item : list) {
-            if (item instanceof Map<?, ?> map) {
-                out.add((Map<String, Object>) map);
+
+        List<Map<String, Object>> result =
+                new ArrayList<>(list.size());
+
+        for (int i = 0; i < list.size(); i++) {
+
+            Object item = list.get(i);
+
+            if (!(item instanceof Map<?, ?> map)) {
+                throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Invalid item at data[" + i +
+                                "]: expected a JSON object"
+                );
             }
+
+            result.add((Map<String, Object>) map);
         }
-        return out;
+
+        return result;
+    }
+
+    private boolean asBoolean(Object value) {
+
+        if (value instanceof Boolean bool) {
+            return bool;
+        }
+
+        if (value instanceof Number number) {
+            return number.intValue() != 0;
+        }
+
+        if (value instanceof String string) {
+            return "true".equalsIgnoreCase(string)
+                    || "1".equals(string)
+                    || "yes".equalsIgnoreCase(string)
+                    || "y".equalsIgnoreCase(string);
+        }
+
+        return false;
     }
 }
