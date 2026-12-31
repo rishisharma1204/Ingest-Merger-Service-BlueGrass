@@ -6,11 +6,21 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.io.InputStream;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 
 @RestController
 public class ApiController {
@@ -50,10 +60,7 @@ public class ApiController {
     ) {
         String t = tenant(tenantId);
         String snapshotDate = Objects.toString(payload.get("snapshot_date"), "2026-12-23");
-        @SuppressWarnings("unchecked")
-        List> data = payload.get("data") instanceof List<?> l
-                ? l.stream().map(o -> (Map<String, Object>) o).toList()
-                : List.of();
+        List> data = extractMapList(payload.get("data"));
         return store.ingestMembers(t, snapshotDate, data);
     }
 
@@ -63,10 +70,7 @@ public class ApiController {
             @RequestBody Map<String, Object> payload
     ) {
         String t = tenant(tenantId);
-        @SuppressWarnings("unchecked")
-        List> data = payload.get("data") instanceof List<?> l
-                ? l.stream().map(o -> (Map<String, Object>) o).toList()
-                : List.of();
+        List> data = extractMapList(payload.get("data"));
         return store.ingestClaims(t, data);
     }
 
@@ -78,10 +82,11 @@ public class ApiController {
             ClassPathResource res = new ClassPathResource("data/" + name);
             if (res.exists()) {
                 try (InputStream is = res.getInputStream()) {
-                    Map<String, Object> json = mapper.readValue(is, new TypeReference<>() {});
-                    @SuppressWarnings("unchecked")
-                    List> data = (List>) json.getOrDefault("data", List.of());
-                    Map<String, Object> r = new LinkedHashMap<>(store.ingestMembers(t, Objects.toString(json.get("snapshot_date"), "2026-12-23"), data));
+                    Map<String, Object> json = mapper.readValue(is, new TypeReference>() {});
+                    List> data = extractMapList(json.get("data"));
+                    Map<String, Object> r = new LinkedHashMap<>(
+                            store.ingestMembers(t, Objects.toString(json.get("snapshot_date"), "2026-12-23"), data)
+                    );
                     r.put("file", name);
                     results.add(r);
                 }
@@ -90,9 +95,8 @@ public class ApiController {
         ClassPathResource claims = new ClassPathResource("data/recent_claims.json");
         if (claims.exists()) {
             try (InputStream is = claims.getInputStream()) {
-                Map<String, Object> json = mapper.readValue(is, new TypeReference<>() {});
-                @SuppressWarnings("unchecked")
-                List> data = (List>) json.getOrDefault("data", List.of());
+                Map<String, Object> json = mapper.readValue(is, new TypeReference>() {});
+                List> data = extractMapList(json.get("data"));
                 Map<String, Object> r = new LinkedHashMap<>(store.ingestClaims(t, data));
                 r.put("file", "recent_claims.json");
                 results.add(r);
@@ -169,5 +173,19 @@ public class ApiController {
     @GetMapping(value = "/metrics", produces = MediaType.TEXT_PLAIN_VALUE)
     public String metrics() {
         return store.prometheusMetrics();
+    }
+
+    @SuppressWarnings("unchecked")
+    private List> extractMapList(Object raw) {
+        if (!(raw instanceof List<?> list)) {
+            return List.of();
+        }
+        List> out = new ArrayList<>(list.size());
+        for (Object item : list) {
+            if (item instanceof Map<?, ?> map) {
+                out.add((Map<String, Object>) map);
+            }
+        }
+        return out;
     }
 }
