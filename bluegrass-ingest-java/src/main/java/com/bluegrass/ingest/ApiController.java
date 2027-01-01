@@ -1,462 +1,158 @@
+
 package com.bluegrass.ingest;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import org.springframework.core.io.ClassPathResource;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PathVariable;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestHeader;
-import org.springframework.web.bind.annotation.RequestParam;
-import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.bind.annotation.*;
 
-import java.io.InputStream;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 
 @RestController
 public class ApiController {
 
-    private static final String TENANT_HEADER = "X-Tenant-Id";
-    private static final String DEFAULT_SNAPSHOT_DATE = "2026-12-23";
-    private static final int MAX_LIMIT = 200;
-
     private final Store store;
-    private final ObjectMapper mapper;
+    private final boolean northstarSmsEnabled;
 
-    public ApiController(Store store, ObjectMapper mapper) {
-        this.store = Objects.requireNonNull(store, "store must not be null");
-        this.mapper = Objects.requireNonNull(mapper, "mapper must not be null");
-    }
-
-    private String tenant(String header) {
-        if (header == null || header.isBlank()) {
-            throw new ResponseStatusException(
-                    HttpStatus.BAD_REQUEST,
-                    "Missing " + TENANT_HEADER + " header"
-            );
-        }
-
-        String tenantId = header.trim();
-
-        if (tenantId.length() > 128) {
-            throw new ResponseStatusException(
-                    HttpStatus.BAD_REQUEST,
-                    "Invalid " + TENANT_HEADER + " header"
-            );
-        }
-
-        return tenantId;
-    }
-
-    private int boundedLimit(int limit) {
-        return Math.min(Math.max(limit, 1), MAX_LIMIT);
+    public ApiController(
+            Store store,
+            @Value("${bluegrass.exports.northstar-sms.enabled:true}") boolean northstarSmsEnabled
+    ) {
+        this.store = store;
+        this.northstarSmsEnabled = northstarSmsEnabled;
     }
 
     @GetMapping("/healthz")
-    public Map<String, String> healthz() {
+    public Map<String, Object> healthz() {
         return Map.of("status", "ok");
     }
 
     @GetMapping("/readyz")
-    public ResponseEntity<Map<String, String>> readyz() {
-        try {
-            store.isReady();
+    public Map<String, Object> readyz() {
+        return Map.of("status", "ready");
+    }
 
-            return ResponseEntity.ok(
-                    Map.of("status", "ready")
-            );
-
-        } catch (Exception e) {
-            return ResponseEntity
-                    .status(HttpStatus.SERVICE_UNAVAILABLE)
-                    .body(Map.of("status", "not_ready"));
-        }
+    @GetMapping("/metrics")
+    public String metrics() {
+        return "# HELP bluegrass_up Service health\n# TYPE bluegrass_up gauge\nbluegrass_up 1\n";
     }
 
     @PostMapping("/v1/ingest/members")
-    public Map<String, Object> ingestMembers(
-            @RequestHeader(
-                    value = TENANT_HEADER,
-                    required = false
-            ) String tenantId,
-
-            @RequestBody(required = false)
-            Map<String, Object> payload
+    public ResponseEntity<?> ingestMembers(
+            @RequestHeader(name = "X-Tenant-Id", required = false) String tenantId,
+            @RequestParam(name = "snapshot_date", defaultValue = "2026-12-23") String snapshotDate,
+            @RequestBody Map<String, Object> body
     ) {
-
-        String tenant = tenant(tenantId);
-        Map<String, Object> body = requirePayload(payload);
-
-        String snapshotDate = Objects.toString(
-                body.get("snapshot_date"),
-                DEFAULT_SNAPSHOT_DATE
-        );
-
-        List<Map<String, Object>> data =
-                extractMapList(body.get("data"));
-
-        return store.ingestMembers(
-                tenant,
-                snapshotDate,
-                data
-        );
+        if (tenantId == null || tenantId.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Missing X-Tenant-Id"));
+        }
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> members = (List<Map<String, Object>>) body.getOrDefault("members", List.of());
+        return ResponseEntity.ok(store.ingestMembers(tenantId, "members", members, snapshotDate));
     }
 
     @PostMapping("/v1/ingest/claims")
-    public Map<String, Object> ingestClaims(
-            @RequestHeader(
-                    value = TENANT_HEADER,
-                    required = false
-            ) String tenantId,
-
-            @RequestBody(required = false)
-            Map<String, Object> payload
+    public ResponseEntity<?> ingestClaims(
+            @RequestHeader(name = "X-Tenant-Id", required = false) String tenantId,
+            @RequestBody Map<String, Object> body
     ) {
-
-        String tenant = tenant(tenantId);
-        Map<String, Object> body = requirePayload(payload);
-
-        List<Map<String, Object>> data =
-                extractMapList(body.get("data"));
-
-        return store.ingestClaims(
-                tenant,
-                data
-        );
-    }
-
-    @PostMapping("/v1/ingest/fixtures")
-    public Map<String, Object> ingestFixtures(
-            @RequestHeader(
-                    value = TENANT_HEADER,
-                    required = false
-            ) String tenantId
-    ) throws Exception {
-
-        String tenant = tenant(tenantId);
-
-        List<Map<String, Object>> results =
-                new ArrayList<>();
-
-        for (String name : List.of(
-                "members_page_1.json",
-                "members_page_2.json",
-                "members_page_3.json"
-        )) {
-
-            ClassPathResource resource =
-                    new ClassPathResource("data/" + name);
-
-            if (!resource.exists()) {
-                continue;
-            }
-
-            try (InputStream input = resource.getInputStream()) {
-
-                Map<String, Object> json = mapper.readValue(
-                        input,
-                        new TypeReference<Map<String, Object>>() {}
-                );
-
-                String snapshotDate = Objects.toString(
-                        json.get("snapshot_date"),
-                        DEFAULT_SNAPSHOT_DATE
-                );
-
-                List<Map<String, Object>> data =
-                        extractMapList(json.get("data"));
-
-                Map<String, Object> result =
-                        new LinkedHashMap<>(
-                                store.ingestMembers(
-                                        tenant,
-                                        snapshotDate,
-                                        data
-                                )
-                        );
-
-                result.put("file", name);
-                results.add(result);
-            }
+        if (tenantId == null || tenantId.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Missing X-Tenant-Id"));
         }
-
-        ClassPathResource claimsResource =
-                new ClassPathResource("data/recent_claims.json");
-
-        if (claimsResource.exists()) {
-
-            try (InputStream input =
-                         claimsResource.getInputStream()) {
-
-                Map<String, Object> json = mapper.readValue(
-                        input,
-                        new TypeReference<Map<String, Object>>() {}
-                );
-
-                List<Map<String, Object>> data =
-                        extractMapList(json.get("data"));
-
-                Map<String, Object> result =
-                        new LinkedHashMap<>(
-                                store.ingestClaims(
-                                        tenant,
-                                        data
-                                )
-                        );
-
-                result.put("file", "recent_claims.json");
-                results.add(result);
-            }
-        }
-
-        return Map.of(
-                "tenant_id", tenant,
-                "results", results
-        );
-    }
-
-    @GetMapping("/v1/members/{mbrId}")
-    public Map<String, Object> getMember(
-            @RequestHeader(
-                    value = TENANT_HEADER,
-                    required = false
-            ) String tenantId,
-
-            @PathVariable String mbrId
-    ) {
-
-        String tenant = tenant(tenantId);
-
-        Map<String, Object> row = store.member(
-                tenant,
-                mbrId
-        ).orElseThrow(() ->
-                new ResponseStatusException(
-                        HttpStatus.NOT_FOUND,
-                        "Member not found"
-                )
-        );
-
-        String status = Objects.toString(
-                row.get("enrollment_status"),
-                "active"
-        );
-
-        boolean optOut = asBoolean(row.get("opt_out"));
-        boolean deceased = "deceased".equalsIgnoreCase(status);
-
-        Map<String, Object> response =
-                new LinkedHashMap<>();
-
-        response.put("mbr_id", row.get("mbr_id"));
-        response.put("care_manager", row.get("care_manager"));
-        response.put("risk_level", row.get("risk_level"));
-        response.put("preferred_language", row.get("preferred_language"));
-
-        response.put(
-                "phone_callable",
-                asBoolean(row.get("phone_callable"))
-        );
-
-        response.put("enrollment_status", status);
-        response.put("opt_out", optOut);
-        response.put("callable", !deceased && !optOut);
-
-        response.put("open_gaps_json", row.get("open_gaps_json"));
-        response.put("closed_gaps_json", row.get("closed_gaps_json"));
-        response.put("last_contact_at", row.get("last_contact_at"));
-        response.put("priority_score", row.get("priority_score"));
-
-        return response;
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> claims = (List<Map<String, Object>>) body.getOrDefault("claims", List.of());
+        return ResponseEntity.ok(store.ingestClaims(tenantId, "claims", claims));
     }
 
     @GetMapping("/v1/members")
-    public Map<String, Object> listMembers(
-            @RequestHeader(
-                    value = TENANT_HEADER,
-                    required = false
-            ) String tenantId,
-
-            @RequestParam(required = false)
-            String care_manager,
-
-            @RequestParam(defaultValue = "50")
-            int limit
+    public ResponseEntity<?> listMembers(
+            @RequestHeader(name = "X-Tenant-Id", required = false) String tenantId,
+            @RequestParam(name = "limit", defaultValue = "50") int limit
     ) {
-
-        String tenant = tenant(tenantId);
-
-        List<Map<String, Object>> items =
-                store.members(
-                        tenant,
-                        care_manager,
-                        boundedLimit(limit)
-                );
-
-        return Map.of(
-                "tenant_id", tenant,
-                "count", items.size(),
-                "items", items
-        );
+        if (tenantId == null || tenantId.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Missing X-Tenant-Id"));
+        }
+        return ResponseEntity.ok(store.listMembers(tenantId, limit));
     }
 
     @GetMapping("/v1/worklist")
-    public Map<String, Object> worklist(
-            @RequestHeader(
-                    value = TENANT_HEADER,
-                    required = false
-            ) String tenantId,
-
-            @RequestParam
-            String care_manager,
-
-            @RequestParam(defaultValue = "50")
-            int limit
+    public ResponseEntity<?> worklist(
+            @RequestHeader(name = "X-Tenant-Id", required = false) String tenantId,
+            @RequestParam(name = "care_manager", required = false) String careManager,
+            @RequestParam(name = "limit", defaultValue = "50") int limit
     ) {
-
-        String tenant = tenant(tenantId);
-
-        if (care_manager == null || care_manager.isBlank()) {
-            throw new ResponseStatusException(
-                    HttpStatus.BAD_REQUEST,
-                    "care_manager must not be blank"
-            );
+        if (tenantId == null || tenantId.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Missing X-Tenant-Id"));
         }
-
-        List<Map<String, Object>> items =
-                store.worklist(
-                        tenant,
-                        care_manager.trim(),
-                        boundedLimit(limit)
-                );
-
-        return Map.of(
-                "tenant_id", tenant,
-                "care_manager", care_manager.trim(),
-                "count", items.size(),
-                "items", items
-        );
-    }
-
-    @PostMapping("/v1/outcomes")
-    public Map<String, Object> postOutcome(
-            @RequestHeader(
-                    value = TENANT_HEADER,
-                    required = false
-            ) String tenantId,
-
-            @RequestBody(required = false)
-            Map<String, Object> body
-    ) {
-
-        String tenant = tenant(tenantId);
-        Map<String, Object> payload = requirePayload(body);
-
-        if (!store.recordOutcome(tenant, payload)) {
-            throw new ResponseStatusException(
-                    HttpStatus.NOT_FOUND,
-                    "Member not found for tenant"
-            );
-        }
-
-        return Map.of(
-                "status", "recorded",
-                "tenant_id", tenant
-        );
+        return ResponseEntity.ok(store.worklist(tenantId, careManager, limit));
     }
 
     @GetMapping("/v1/admin/status")
-    public Map<String, Object> adminStatus(
-            @RequestHeader(
-                    value = TENANT_HEADER,
-                    required = false
-            ) String tenantId
+    public ResponseEntity<?> adminStatus(
+            @RequestHeader(name = "X-Tenant-Id", required = false) String tenantId
     ) {
-
-        return store.adminStatus(tenant(tenantId));
+        if (tenantId == null || tenantId.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Missing X-Tenant-Id"));
+        }
+        return ResponseEntity.ok(store.adminStatus(tenantId));
     }
 
-    @GetMapping(
-            value = "/metrics",
-            produces = MediaType.TEXT_PLAIN_VALUE
-    )
-    public String metrics() {
-        return store.prometheusMetrics();
-    }
-
-    private Map<String, Object> requirePayload(
-            Map<String, Object> payload
+    @GetMapping("/v1/exports/northstar-sms")
+    public ResponseEntity<?> exportNorthstarSms(
+            @RequestHeader(name = "X-Tenant-Id", required = false) String tenantId,
+            @RequestParam(name = "format", defaultValue = "csv") String format,
+            @RequestParam(name = "care_manager", required = false) String careManager,
+            @RequestParam(name = "limit", required = false) Integer limit
     ) {
-
-        if (payload == null) {
-            throw new ResponseStatusException(
-                    HttpStatus.BAD_REQUEST,
-                    "Request body must be a JSON object"
-            );
+        if (tenantId == null || tenantId.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Missing X-Tenant-Id"));
+        }
+        if (!northstarSmsEnabled) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("error", "Northstar SMS export disabled"));
         }
 
-        return payload;
+        Map<String, Object> payload = store.exportNorthstarSms(tenantId, careManager, limit);
+        if ("json".equalsIgnoreCase(format)) {
+            return ResponseEntity.ok(payload);
+        }
+
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> items = (List<Map<String, Object>>) payload.get("items");
+        StringBuilder csv = new StringBuilder("mbr_id,phone,preferred_language,priority_score\n");
+        for (Map<String, Object> item : items) {
+            csv.append(csvEscape(item.get("mbr_id"))).append(',')
+               .append(csvEscape(item.get("phone"))).append(',')
+               .append(csvEscape(item.get("preferred_language"))).append(',')
+               .append(csvEscape(item.get("priority_score"))).append('\n');
+        }
+
+        return ResponseEntity.ok()
+                .header("Content-Type", "text/csv; charset=utf-8")
+                .header("Content-Disposition", "attachment; filename=\"northstar_sms_" + tenantId + ".csv\"")
+                .header("X-Export-Count", String.valueOf(payload.get("exported_count")))
+                .header("X-Excluded-Total", String.valueOf(payload.get("excluded_total")))
+                .body(csv.toString());
     }
 
-    @SuppressWarnings("unchecked")
-    private List<Map<String, Object>> extractMapList(
-            Object raw
+    @GetMapping("/v1/exports/care-manager-mail")
+    public ResponseEntity<?> exportCareManagerMail(
+            @RequestHeader(name = "X-Tenant-Id", required = false) String tenantId,
+            @RequestParam(name = "care_manager", required = false) String careManager,
+            @RequestParam(name = "limit", required = false) Integer limit
     ) {
-
-        if (!(raw instanceof List<?> list)) {
-            throw new ResponseStatusException(
-                    HttpStatus.BAD_REQUEST,
-                    "'data' must be a JSON array"
-            );
+        if (tenantId == null || tenantId.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Missing X-Tenant-Id"));
         }
-
-        List<Map<String, Object>> result =
-                new ArrayList<>(list.size());
-
-        for (int i = 0; i < list.size(); i++) {
-
-            Object item = list.get(i);
-
-            if (!(item instanceof Map<?, ?> map)) {
-                throw new ResponseStatusException(
-                        HttpStatus.BAD_REQUEST,
-                        "Invalid item at data[" + i +
-                                "]: expected a JSON object"
-                );
-            }
-
-            result.add((Map<String, Object>) map);
-        }
-
-        return result;
+        return ResponseEntity.ok(store.exportCareManagerMail(tenantId, careManager, limit));
     }
 
-    private boolean asBoolean(Object value) {
-
-        if (value instanceof Boolean bool) {
-            return bool;
+    private String csvEscape(Object value) {
+        String s = value == null ? "" : value.toString();
+        if (s.contains(",") || s.contains("\"") || s.contains("\n")) {
+            return "\"" + s.replace("\"", "\"\"") + "\"";
         }
-
-        if (value instanceof Number number) {
-            return number.intValue() != 0;
-        }
-
-        if (value instanceof String string) {
-            return "true".equalsIgnoreCase(string)
-                    || "1".equals(string)
-                    || "yes".equalsIgnoreCase(string)
-                    || "y".equalsIgnoreCase(string);
-        }
-
-        return false;
+        return s;
     }
 }
